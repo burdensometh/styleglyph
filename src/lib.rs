@@ -9,6 +9,7 @@ pub mod fallback;
 pub mod layout;
 pub mod selection;
 pub mod cache;
+pub mod incremental;
 pub mod reference;
 
 pub use model::*;

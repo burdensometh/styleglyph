@@ -131,10 +131,10 @@ pub struct Paragraph { pub analysis: Analysis, pub runs: Vec<ShapedRun>, pub lay
 pub struct Edit { pub replace: Span, pub insert: String }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Snapshot { pub revision: u64, pub text: String, pub analysis: Analysis, pub runs: Vec<ShapedRun>, pub layout: LayoutResult, pub key: String }
+pub struct Snapshot { pub revision: u64, pub text: String, pub analysis: Analysis, pub runs: Vec<ShapedRun>, pub layout: LayoutResult, pub key: String, pub shape_key: String }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CacheReceipt { pub old_revision: u64, pub new_revision: u64, pub invalidated: Vec<Span>, pub reused_runs: usize, pub published: bool }
+pub struct CacheReceipt { pub old_revision: u64, pub new_revision: u64, pub invalidated: Vec<Span>, pub reused_runs: usize, pub reused_clusters: usize, pub published: bool }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffReport { pub equal: bool, pub first_cluster: Option<usize>, pub reason: String, pub fast_width: i32, pub reference_width: i32 }

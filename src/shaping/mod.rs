@@ -43,7 +43,7 @@ fn simple_cluster(atom: &AtomicSpan, face: &FontFace, decision: FontDecision, fe
     ShapedCluster { source: atom.source.clone(), glyphs, advance, script: atom.script, direction: atom.direction, level: atom.level, face_id: face.id.clone(), carets, decision }
 }
 
-fn can_ligate(a: &AtomicSpan, b: &AtomicSpan, text: &str) -> bool {
+pub(crate) fn can_ligate(a: &AtomicSpan, b: &AtomicSpan, text: &str) -> bool {
     a.direction == Direction::Ltr && b.direction == Direction::Ltr && &text[a.source.start..b.source.end] == "fi"
 }
 
@@ -58,9 +58,10 @@ fn ligature(a: &AtomicSpan, b: &AtomicSpan, face: &FontFace, decision: FontDecis
     }
 }
 
-fn contextual_arabic(cluster: &mut ShapedCluster, joins_left: bool, joins_right: bool) {
+fn contextual_arabic(cluster: &mut ShapedCluster, left: Option<(Script, Direction)>, right: Option<(Script, Direction)>) {
     if cluster.script != Script::Arabic || cluster.glyphs.is_empty() { return; }
-    let salt = match (joins_left, joins_right) { (true,true) => 3, (true,false) => 2, (false,true) => 1, _ => 0 };
+    let joins = |side: Option<(Script, Direction)>| side.map(|(s, d)| s == Script::Arabic && d == cluster.direction).unwrap_or(false);
+    let salt = match (joins(left), joins(right)) { (true,true) => 3, (true,false) => 2, (false,true) => 1, _ => 0 };
     cluster.glyphs[0].id ^= salt;
 }
 
@@ -75,29 +76,49 @@ fn push_run(runs: &mut Vec<ShapedRun>, cluster: ShapedCluster, feature_revision:
     runs.push(ShapedRun { source: cluster.source.clone(), script: cluster.script, direction: cluster.direction, level: cluster.level, clusters: vec![cluster], feature_revision });
 }
 
-pub fn shape(analysis: &Analysis, fonts: &FontBook, features: &FeatureSet) -> Result<Vec<ShapedRun>, EngineError> {
+/// Group ordered clusters into runs. Shared by the cold pipeline and the
+/// incremental splice so both produce identical run boundaries.
+pub(crate) fn group_runs(clusters: Vec<ShapedCluster>, feature_revision: u64) -> Vec<ShapedRun> {
+    let mut runs = Vec::new();
+    for cluster in clusters { push_run(&mut runs, cluster, feature_revision); }
+    runs
+}
+
+/// Shape `analysis.atoms[range]` into clusters. The atoms outside the range
+/// are not reshaped, but the immediate neighbours still supply the only two
+/// kinds of cross-atom context this engine has: Arabic contextual joining
+/// looks one cluster to each side, and ligatures pair adjacent atoms. The
+/// caller must guarantee no ligature pair straddles the range boundary
+/// (the incremental reshaper expands the range until that holds).
+pub(crate) fn shape_window(analysis: &Analysis, range: std::ops::Range<usize>, fonts: &FontBook, features: &FeatureSet) -> Result<Vec<ShapedCluster>, EngineError> {
+    let atoms = &analysis.atoms[range.clone()];
     let mut clusters = Vec::new();
     let mut i = 0;
-    while i < analysis.atoms.len() {
-        let atom = &analysis.atoms[i];
+    while i < atoms.len() {
+        let atom = &atoms[i];
         let decision = fallback::choose_face(atom, fonts, features)?;
         let face = fonts.face(&decision.face_id).ok_or_else(|| EngineError::Invariant("fallback selected an absent face".into()))?;
-        if features.ligatures && i + 1 < analysis.atoms.len() && can_ligate(atom, &analysis.atoms[i+1], &analysis.text) {
-            let other = fallback::choose_face(&analysis.atoms[i+1], fonts, features)?;
-            if other.face_id == decision.face_id && decision.uncovered.is_empty() && other.uncovered.is_empty() { clusters.push(ligature(atom, &analysis.atoms[i+1], face, decision)); i += 2; continue; }
+        if features.ligatures && i + 1 < atoms.len() && can_ligate(atom, &atoms[i+1], &analysis.text) {
+            let other = fallback::choose_face(&atoms[i+1], fonts, features)?;
+            if other.face_id == decision.face_id && decision.uncovered.is_empty() && other.uncovered.is_empty() { clusters.push(ligature(atom, &atoms[i+1], face, decision)); i += 2; continue; }
         }
         clusters.push(simple_cluster(atom, face, decision, features));
         i += 1;
     }
     if features.contextual_forms {
+        let side = |atom: Option<&AtomicSpan>| atom.map(|a| (a.script, a.direction));
         for i in 0..clusters.len() {
-            let left = i > 0 && clusters[i-1].script == Script::Arabic && clusters[i-1].direction == clusters[i].direction;
-            let right = i + 1 < clusters.len() && clusters[i+1].script == Script::Arabic && clusters[i+1].direction == clusters[i].direction;
+            let left = if i > 0 { Some((clusters[i-1].script, clusters[i-1].direction)) } else { side(range.start.checked_sub(1).and_then(|p| analysis.atoms.get(p))) };
+            let right = if i + 1 < clusters.len() { Some((clusters[i+1].script, clusters[i+1].direction)) } else { side(analysis.atoms.get(range.end)) };
             contextual_arabic(&mut clusters[i], left, right);
         }
     }
-    let mut runs = Vec::new();
-    for cluster in clusters { push_run(&mut runs, cluster, features.revision); }
+    Ok(clusters)
+}
+
+pub fn shape(analysis: &Analysis, fonts: &FontBook, features: &FeatureSet) -> Result<Vec<ShapedRun>, EngineError> {
+    let clusters = shape_window(analysis, 0..analysis.atoms.len(), fonts, features)?;
+    let runs = group_runs(clusters, features.revision);
     validate_partition(analysis, &runs)?;
     Ok(runs)
 }
