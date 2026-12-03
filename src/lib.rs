@@ -8,10 +8,16 @@ pub mod shaping;
 pub mod fallback;
 pub mod layout;
 pub mod selection;
+pub mod annotation;
+/// Descriptive plural alias for the annotation anchoring module.
+pub mod annotations {
+    pub use crate::annotation::*;
+}
 pub mod cache;
 pub mod reference;
 
 pub use model::*;
+pub use annotation::*;
 
 /// One complete cold pipeline. Incremental clients can call the individual
 /// modules when they need to retain a cache or inspect an intermediate stage.

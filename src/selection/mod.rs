@@ -36,10 +36,7 @@ fn clamp_offset(text: &str, offset: usize) -> usize {
     x
 }
 
-pub fn make_selection(analysis: &Analysis, layout: &LayoutResult, anchor: Hit, focus: Hit) -> Result<Selection, EngineError> {
-    let a = clamp_offset(&analysis.text, anchor.byte_offset);
-    let b = clamp_offset(&analysis.text, focus.byte_offset);
-    let source = Span::new(a.min(b), a.max(b));
+pub fn highlights_for_source(layout: &LayoutResult, source: Span) -> Vec<Highlight> {
     let mut highlights = Vec::new();
     for line in &layout.lines {
         let mut current: Option<Highlight> = None;
@@ -54,6 +51,14 @@ pub fn make_selection(analysis: &Analysis, layout: &LayoutResult, anchor: Hit, f
         }
         if let Some(h) = current { highlights.push(h); }
     }
+    highlights
+}
+
+pub fn make_selection(analysis: &Analysis, layout: &LayoutResult, anchor: Hit, focus: Hit) -> Result<Selection, EngineError> {
+    let a = clamp_offset(&analysis.text, anchor.byte_offset);
+    let b = clamp_offset(&analysis.text, focus.byte_offset);
+    let source = Span::new(a.min(b), a.max(b));
+    let highlights = highlights_for_source(layout, source.clone());
     let copied = analysis.text[source.start..source.end].to_owned();
     Ok(Selection { source, anchor, focus, highlights, copied })
 }
