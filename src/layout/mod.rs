@@ -88,7 +88,26 @@ pub fn layout(analysis: &Analysis, runs: &[ShapedRun], width: i32, line_height: 
     all_carets.dedup();
     let result = LayoutResult { width, line_height, lines, carets: all_carets };
     validate_layout(&result)?;
+    validate_rule_placement(&result, &shaping::flatten(runs))?;
     Ok(result)
+}
+
+/// A configured replacement is one shaped cluster and must be placed as a
+/// whole on exactly one line: wrapping must never split an indivisible rule
+/// match (or any mapping-backed rule cluster).
+fn validate_rule_placement(layout: &LayoutResult, clusters: &[ShapedCluster]) -> Result<(), EngineError> {
+    for (index, cluster) in clusters.iter().enumerate() {
+        if cluster.source_map.rule_id.is_none() { continue; }
+        let placements: Vec<&PositionedCluster> = layout.lines.iter().flat_map(|line| &line.clusters).filter(|c| c.cluster_index == index).collect();
+        if placements.len() != 1 {
+            return Err(EngineError::Invariant(format!("rule replacement {:?} was split into {} line placements", cluster.source, placements.len())));
+        }
+        let placed = placements[0];
+        if placed.source != cluster.source || placed.width != cluster.visual_width() {
+            return Err(EngineError::Invariant(format!("rule replacement {:?} lost its source/width during placement", cluster.source)));
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_layout(layout: &LayoutResult) -> Result<(), EngineError> {

@@ -60,6 +60,7 @@ pub fn make_selection(analysis: &Analysis, layout: &LayoutResult, anchor: Hit, f
 
 pub fn project_hit(layout: &LayoutResult, hit: &Hit) -> Option<Point> {
     let line = layout.lines.get(hit.line)?;
+    if line.clusters.is_empty() { return Some(Point { x: 0, y: line.y + line.height / 2 }); }
     let preferred = line.clusters.iter().find(|cluster| cluster.cluster_index == hit.cluster_index)
         .and_then(|cluster| cluster.carets.iter().find(|caret| caret.byte_offset == hit.byte_offset && caret.affinity == hit.affinity));
     let caret = preferred.or_else(|| line.clusters.iter().flat_map(|cluster| &cluster.carets)
@@ -90,4 +91,5 @@ mod tests {
     fn para(s:&str)->Paragraph { crate::shape_paragraph(s,&ParagraphOptions{width:80,..Default::default()},&crate::fallback::fixture_fonts()).unwrap() }
     #[test] fn copy_is_logical_not_visual() { let p=para("ab אב"); let s=make_selection(&p.analysis,&p.layout,Hit{byte_offset:0,affinity:Affinity::Leading,line:0,cluster_index:0,distance:0},Hit{byte_offset:p.analysis.text.len(),affinity:Affinity::Trailing,line:0,cluster_index:0,distance:0}).unwrap(); assert_eq!(s.copied,"ab אב"); }
     #[test] fn hit_projects_to_caret() { let p=para("office"); let (h,q)=round_trip(&p.layout,Point{x:15,y:0}).unwrap(); let h2=hit_test(&p.layout,q).unwrap(); assert_eq!((h.byte_offset,h.affinity),(h2.byte_offset,h2.affinity)); }
+    #[test] fn empty_paragraph_hit_round_trips() { let p=para(""); let h=hit_test(&p.layout,Point{x:0,y:0}).unwrap(); let q=project_hit(&p.layout,&h).expect("empty-line hit projects"); let h2=hit_test(&p.layout,q).unwrap(); assert_eq!((h.byte_offset,h.affinity),(h2.byte_offset,h2.affinity)); assert_eq!(h.byte_offset,0); }
 }

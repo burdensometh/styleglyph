@@ -10,25 +10,39 @@ pub fn choose_face(atom: &AtomicSpan, fonts: &FontBook, features: &FeatureSet) -
     if fonts.faces.is_empty() { return Err(EngineError::EmptyFontBook); }
     let wants_color = presentation_requires_color(atom, features);
     let visible: Vec<char> = atom.codepoints.iter().map(|p| p.ch).filter(|c| !is_join_control(*c) && !is_directional_control(*c) && !is_variation_selector(*c)).collect();
+    Ok(choose_for_visible(&visible, wants_color, fonts))
+}
+
+/// Choose one face for an explicit replacement glyph sequence produced by a
+/// configured rule. The rule mapping keeps the sequence together in one
+/// cluster, so the same "one face per cluster" rule applies.
+pub fn choose_face_for_chars(chars: &[char], fonts: &FontBook, features: &FeatureSet) -> Result<FontDecision, EngineError> {
+    if fonts.faces.is_empty() { return Err(EngineError::EmptyFontBook); }
+    let wants_color = features.emoji_presentation && chars.iter().any(|c| *c == '\u{fe0f}');
+    let visible: Vec<char> = chars.iter().copied().filter(|c| !is_join_control(*c) && !is_directional_control(*c) && !is_variation_selector(*c)).collect();
+    Ok(choose_for_visible(&visible, wants_color, fonts))
+}
+
+fn choose_for_visible(visible: &[char], wants_color: bool, fonts: &FontBook) -> FontDecision {
     for face in fonts.preferred_faces() {
         if wants_color && !face.color { continue; }
         if visible.iter().all(|c| face.covers(*c)) {
-            return Ok(FontDecision { face_id: face.id.clone(), uncovered: Vec::new(), reason: if wants_color { "full cluster coverage with requested emoji presentation".into() } else { "first preferred face covering the atomic cluster".into() } });
+            return FontDecision { face_id: face.id.clone(), uncovered: Vec::new(), reason: if wants_color { "full cluster coverage with requested emoji presentation".into() } else { "first preferred face covering the atomic cluster".into() } };
         }
     }
     for face in &fonts.faces {
         if wants_color && !face.color { continue; }
         if visible.iter().all(|c| face.covers(*c)) {
-            return Ok(FontDecision { face_id: face.id.clone(), uncovered: Vec::new(), reason: "fallback face covers the atomic cluster".into() });
+            return FontDecision { face_id: face.id.clone(), uncovered: Vec::new(), reason: "fallback face covers the atomic cluster".into() };
         }
     }
-    let base = atom.codepoints.iter().map(|p| p.ch).find(|c| !is_mark(*c) && !is_join_control(*c) && !is_directional_control(*c) && !is_variation_selector(*c));
+    let base = visible.iter().copied().find(|c| !is_mark(*c) && !is_join_control(*c) && !is_directional_control(*c) && !is_variation_selector(*c));
     let first = base
         .and_then(|base| fonts.preferred_faces().into_iter().find(|face| face.covers(base)))
         .or_else(|| fonts.preferred_faces().first().copied())
         .unwrap_or(&fonts.faces[0]);
-    let uncovered = visible.into_iter().filter(|c| !first.covers(*c)).collect();
-    Ok(FontDecision { face_id: first.id.clone(), uncovered, reason: "no face covers the full atomic cluster; preserve the base face and emit one missing cluster".into() })
+    let uncovered = visible.iter().copied().filter(|c| !first.covers(*c)).collect();
+    FontDecision { face_id: first.id.clone(), uncovered, reason: "no face covers the full atomic cluster; preserve the base face and emit one missing cluster".into() }
 }
 
 pub fn fixture_fonts() -> FontBook {

@@ -74,6 +74,33 @@ pub struct Glyph { pub id: u32, pub source: Span, pub advance: i32, pub offset: 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CaretStop { pub byte_offset: usize, pub x: i32, pub affinity: Affinity, pub kind: CaretKind }
 
+/// One link of the stable source→glyph map: a source byte segment and the
+/// glyph indices that realize it, with cluster-local geometry on the same
+/// advance basis as the line width. Entries are ordered and partition the
+/// owning cluster's source span without overlap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceMapEntry {
+    pub source: Span,
+    pub glyphs: Vec<usize>,
+    pub x_start: i32,
+    pub x_end: i32,
+}
+
+/// The deterministic source→glyph mapping produced for one shaped cluster.
+/// `rule_id` is `Some` for clusters emitted by a configured replacement
+/// rule; legacy shaping clusters carry a coarse whole-span map with `None`.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct SourceMap {
+    pub rule_id: Option<String>,
+    pub entries: Vec<SourceMapEntry>,
+}
+impl SourceMap {
+    pub fn legacy(source: Span, glyph_count: usize, advance: i32) -> Self {
+        Self { rule_id: None, entries: vec![SourceMapEntry { source, glyphs: (0..glyph_count).collect(), x_start: 0, x_end: advance }] }
+    }
+    pub fn is_rule_replacement(&self) -> bool { self.rule_id.is_some() }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShapedCluster {
     pub source: Span,
@@ -85,6 +112,9 @@ pub struct ShapedCluster {
     pub face_id: String,
     pub carets: Vec<CaretStop>,
     pub decision: FontDecision,
+    /// Stable source→glyph mapping; both line width and caret geometry are
+    /// derived from this map's advance prefixes.
+    pub source_map: SourceMap,
 }
 impl ShapedCluster {
     pub fn visual_width(&self) -> i32 { self.advance.max(0) }
@@ -120,9 +150,112 @@ pub struct Selection { pub source: Span, pub anchor: Hit, pub focus: Hit, pub hi
 pub struct FeatureSet { pub ligatures: bool, pub contextual_forms: bool, pub mark_positioning: bool, pub emoji_presentation: bool, pub revision: u64 }
 impl Default for FeatureSet { fn default() -> Self { Self { ligatures: true, contextual_forms: true, mark_positioning: true, emoji_presentation: true, revision: 1 } } }
 
+/// Cardinality shape of a configured replacement rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplacementCardinality { OneToOne, OneToMany, ManyToOne, ManyToMany }
+
+/// The replacement side of a configurable source rule.
+///
+/// - [`ReplacementKind::ManyToOne`] collapses several source characters into
+///   one glyph (a ligature). The match is an indivisible layout unit: line
+///   wrapping must keep the whole match on one line.
+/// - [`ReplacementKind::OneToMany`] expands one source character into several
+///   replacement glyphs; the mapped glyph sequence owns the source span and
+///   every caret offset stays at a legal UTF-8 boundary of the source.
+/// - [`ReplacementKind::Sequence`] is the general ordered form with an
+///   explicit atomicity flag.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParagraphOptions { pub direction: Direction, pub width: i32, pub line_height: i32, pub features: FeatureSet }
-impl Default for ParagraphOptions { fn default() -> Self { Self { direction: Direction::Ltr, width: 640, line_height: 20, features: FeatureSet::default() } } }
+pub enum ReplacementKind {
+    ManyToOne { glyph: char },
+    OneToMany { glyphs: Vec<char> },
+    Sequence { glyphs: Vec<char>, atomic: bool },
+}
+impl ReplacementKind {
+    pub fn replacement_chars(&self) -> Vec<char> {
+        match self {
+            ReplacementKind::ManyToOne { glyph } => vec![*glyph],
+            ReplacementKind::OneToMany { glyphs } | ReplacementKind::Sequence { glyphs, .. } => glyphs.clone(),
+        }
+    }
+    /// Whether the replacement is a single indivisible glyph unit.
+    pub fn is_atomic(&self) -> bool {
+        match self {
+            ReplacementKind::ManyToOne { .. } => true,
+            ReplacementKind::OneToMany { .. } => false,
+            ReplacementKind::Sequence { atomic, .. } => *atomic,
+        }
+    }
+    pub fn cardinality(&self, pattern_chars: usize) -> ReplacementCardinality {
+        let out = self.replacement_chars().len();
+        match (pattern_chars, out) {
+            (1, 1) => ReplacementCardinality::OneToOne,
+            (1, _) => ReplacementCardinality::OneToMany,
+            (_, 1) => ReplacementCardinality::ManyToOne,
+            _ => ReplacementCardinality::ManyToMany,
+        }
+    }
+}
+
+/// One configurable literal replacement rule. Rules are applied in a stable,
+/// deterministic order: higher [`ReplacementRule::priority`] wins overlaps,
+/// then longer patterns, then configuration order. Toggling `enabled` and
+/// changing advance-bearing output invalidates cached layout identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplacementRule {
+    pub id: String,
+    /// Literal source text matched as a whole sequence of atomic spans.
+    pub pattern: String,
+    pub kind: ReplacementKind,
+    pub enabled: bool,
+    pub priority: i32,
+}
+impl ReplacementRule {
+    pub fn many_to_one(id: impl Into<String>, pattern: impl Into<String>, glyph: char) -> Self {
+        Self { id: id.into(), pattern: pattern.into(), kind: ReplacementKind::ManyToOne { glyph }, enabled: true, priority: 0 }
+    }
+    pub fn one_to_many(id: impl Into<String>, pattern: impl Into<String>, glyphs: Vec<char>) -> Self {
+        Self { id: id.into(), pattern: pattern.into(), kind: ReplacementKind::OneToMany { glyphs }, enabled: true, priority: 0 }
+    }
+    pub fn sequence(id: impl Into<String>, pattern: impl Into<String>, glyphs: Vec<char>, atomic: bool) -> Self {
+        Self { id: id.into(), pattern: pattern.into(), kind: ReplacementKind::Sequence { glyphs, atomic }, enabled: true, priority: 0 }
+    }
+    /// Build a rule from a literal `pattern -> replacement` pair, inferring
+    /// the cardinality from character counts.
+    pub fn substitution(id: impl Into<String>, pattern: impl Into<String>, replacement: &str) -> Self {
+        let id = id.into();
+        let pattern = pattern.into();
+        let glyphs: Vec<char> = replacement.chars().collect();
+        let pcount = pattern.chars().count();
+        let kind = if pcount > 1 && glyphs.len() == 1 {
+            ReplacementKind::ManyToOne { glyph: glyphs[0] }
+        } else if pcount == 1 && glyphs.len() > 1 {
+            ReplacementKind::OneToMany { glyphs }
+        } else {
+            let atomic = glyphs.len() <= 1;
+            ReplacementKind::Sequence { glyphs, atomic }
+        };
+        Self { id, pattern, kind, enabled: true, priority: 0 }
+    }
+    pub fn disabled(mut self) -> Self { self.enabled = false; self }
+    pub fn with_priority(mut self, priority: i32) -> Self { self.priority = priority; self }
+    pub fn set_enabled(&mut self, enabled: bool) { self.enabled = enabled; }
+    pub fn replacement_chars(&self) -> Vec<char> { self.kind.replacement_chars() }
+    pub fn is_atomic(&self) -> bool { self.kind.is_atomic() }
+    pub fn cardinality(&self) -> ReplacementCardinality { self.kind.cardinality(self.pattern.chars().count()) }
+    pub fn validate(&self) -> Result<(), EngineError> {
+        if self.pattern.is_empty() { return Err(EngineError::Parse(format!("replacement rule {} has an empty pattern", self.id))); }
+        if self.replacement_chars().is_empty() { return Err(EngineError::Parse(format!("replacement rule {} has an empty replacement", self.id))); }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParagraphOptions { pub direction: Direction, pub width: i32, pub line_height: i32, pub features: FeatureSet, pub rules: Vec<ReplacementRule> }
+impl ParagraphOptions {
+    /// Attach a configurable replacement rule set to these options.
+    pub fn with_rules(mut self, rules: Vec<ReplacementRule>) -> Self { self.rules = rules; self }
+}
+impl Default for ParagraphOptions { fn default() -> Self { Self { direction: Direction::Ltr, width: 640, line_height: 20, features: FeatureSet::default(), rules: Vec::new() } } }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paragraph { pub analysis: Analysis, pub runs: Vec<ShapedRun>, pub layout: LayoutResult }

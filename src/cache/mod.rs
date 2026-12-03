@@ -60,8 +60,21 @@ fn reusable_run_count(old: &[ShapedRun], new: &[ShapedRun], old_changed: Span, n
 
 pub fn contract_key(text: &str, options: &ParagraphOptions, fonts: &FontBook) -> String {
     let mut h = 1469598103934665603u64;
-    for b in text.bytes().chain(options.width.to_le_bytes()).chain(options.line_height.to_le_bytes()).chain(options.features.revision.to_le_bytes()).chain(fonts.revision.to_le_bytes()) { h = (h ^ b as u64).wrapping_mul(1099511628211); }
-    format!("sg1-{h:016x}-{:?}-{}", options.direction, fonts.faces.iter().map(|f| f.revision).sum::<u64>())
+    for b in text.bytes().chain(options.width.to_le_bytes()).chain(options.line_height.to_le_bytes()).chain(options.features.revision.to_le_bytes()) { h = (h ^ b as u64).wrapping_mul(1099511628211); }
+    // Feature toggles and the full rule configuration are part of shaping
+    // identity: flipping a rule that changes advance must produce a distinct
+    // contract key and therefore a rebuilt layout.
+    h = crate::rules::fnv1a64(h, &[
+        options.features.ligatures as u8,
+        options.features.contextual_forms as u8,
+        options.features.mark_positioning as u8,
+        options.features.emoji_presentation as u8,
+    ]);
+    let rules_fp = crate::rules::fingerprint_rules(&options.rules);
+    h = crate::rules::fnv1a64(h, &rules_fp.to_le_bytes());
+    for b in fonts.revision.to_le_bytes() { h = (h ^ b as u64).wrapping_mul(1099511628211); }
+    let face_revision_sum = fonts.faces.iter().map(|f| f.revision).sum::<u64>();
+    format!("sg1-{h:016x}-{:?}-{}-rules{rules_fp:016x}", options.direction, face_revision_sum)
 }
 
 pub fn diff_snapshots(a: &Snapshot, b: &Snapshot) -> Vec<String> {

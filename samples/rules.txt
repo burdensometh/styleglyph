@@ -1,0 +1,9 @@
+# StyleGlyph configurable replacement rules.
+# Lines are `pattern => replacement` (literal output glyphs) or
+# `id<TAB>pattern<TAB>replacement`. Blank lines and # comments are ignored.
+# Many source chars -> one glyph is an atomic (unbreakable) replacement;
+# one source char -> several glyphs is a mapped expansion.
+ff => f
+æ => ae
+ø => oe
+fi => ﬁ

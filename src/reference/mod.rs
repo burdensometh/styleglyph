@@ -7,7 +7,7 @@ pub fn cold(text: &str, options: &ParagraphOptions, fonts: &FontBook) -> Result<
     // intentionally allocation-heavy so optimization work can compare against
     // an independent cold rebuild rather than another cache path.
     let analysis = crate::text::analyze(&text.to_string(), options.direction);
-    let runs = crate::shaping::shape(&analysis.clone(), &fonts.clone(), &options.features.clone())?;
+    let runs = crate::shaping::shape_with_rules(&analysis.clone(), &fonts.clone(), &options.features.clone(), &options.rules)?;
     let layout = crate::layout::layout(&analysis.clone(), &runs.clone(), options.width, options.line_height)?;
     Ok(Paragraph { analysis, runs, layout })
 }
