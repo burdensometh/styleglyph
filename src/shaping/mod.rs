@@ -35,7 +35,8 @@ fn simple_cluster(atom: &AtomicSpan, face: &FontFace, decision: FontDecision, fe
         }
     }
     let mut carets = vec![CaretStop { byte_offset: atom.source.start, x: 0, affinity: Affinity::Leading, kind: CaretKind::ClusterEdge }];
-    if glyphs.len() > 1 && base.is_some() && atom.codepoints.iter().filter(|p| !is_mark(p.ch)).count() > 1 {
+    let sequence = atom.codepoints.iter().any(|p| is_variation_selector(p.ch) || is_join_control(p.ch));
+    if !sequence && glyphs.len() > 1 && base.is_some() && atom.codepoints.iter().filter(|p| !is_mark(p.ch)).count() > 1 {
         let count = atom.codepoints.len() as i32;
         for (i,p) in atom.codepoints.iter().enumerate().skip(1) { carets.push(CaretStop { byte_offset: p.byte_span.start, x: advance * i as i32 / count, affinity: Affinity::Leading, kind: CaretKind::Internal }); }
     }

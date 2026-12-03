@@ -27,6 +27,12 @@ impl ParagraphCache {
     pub fn edit(&self, id: &str, expected_revision: u64, edit: &Edit, options: &ParagraphOptions, fonts: &FontBook) -> Result<(Arc<Snapshot>, CacheReceipt), EngineError> {
         let old = self.get(id).ok_or_else(|| EngineError::CacheConflict(format!("unknown paragraph {id}")))?;
         if old.revision != expected_revision { return Err(EngineError::CacheConflict(format!("revision {} is stale; current is {}", expected_revision, old.revision))); }
+        // The snapshot's identity must still match the inputs. If font
+        // coverage, features or paragraph geometry changed, the stored face
+        // choices are not valid to reuse even before any text is edited.
+        if contract_key(&old.text, options, fonts) != old.key {
+            return Err(EngineError::CacheConflict("cached snapshot was shaped with different options, features or font coverage".into()));
+        }
         crate::text::validate_span(&old.text, edit.replace.clone())?;
         if *self.failpoint.read().expect("cache failpoint lock") == PublishFailpoint::BeforeBuild { return Err(EngineError::CacheConflict("injected failure before build".into())); }
         let changed_old = crate::text::surrounding_context(&old.analysis, edit.replace.clone());
@@ -58,10 +64,29 @@ fn reusable_run_count(old: &[ShapedRun], new: &[ShapedRun], old_changed: Span, n
     prefix + suffix
 }
 
+/// Identity of everything a shaping/layout result depends on. Font coverage
+/// participates directly, so adding or removing a range on any face — even
+/// without bumping a counter — invalidates old choices instead of letting a
+/// previous face selection be reused.
 pub fn contract_key(text: &str, options: &ParagraphOptions, fonts: &FontBook) -> String {
     let mut h = 1469598103934665603u64;
-    for b in text.bytes().chain(options.width.to_le_bytes()).chain(options.line_height.to_le_bytes()).chain(options.features.revision.to_le_bytes()).chain(fonts.revision.to_le_bytes()) { h = (h ^ b as u64).wrapping_mul(1099511628211); }
-    format!("sg1-{h:016x}-{:?}-{}", options.direction, fonts.faces.iter().map(|f| f.revision).sum::<u64>())
+    let mut push = |bytes: &[u8]| { for b in bytes.iter().copied() { h = (h ^ b as u64).wrapping_mul(1099511628211); } };
+    push(text.as_bytes());
+    push(&options.width.to_le_bytes());
+    push(&options.line_height.to_le_bytes());
+    push(&options.features.revision.to_le_bytes());
+    push(&[options.features.ligatures as u8, options.features.contextual_forms as u8, options.features.mark_positioning as u8, options.features.emoji_presentation as u8]);
+    push(&fonts.revision.to_le_bytes());
+    for id in &fonts.preferred { push(id.as_bytes()); push(&[0]); }
+    for face in &fonts.faces {
+        push(face.id.as_bytes()); push(&[0]);
+        push(&face.revision.to_le_bytes());
+        push(&[face.color as u8]);
+        for (a, b) in &face.coverage { push(&(*a as u32).to_le_bytes()); push(&(*b as u32).to_le_bytes()); }
+        for (c, a) in &face.advances { push(&(*c as u32).to_le_bytes()); push(&a.to_le_bytes()); }
+        push(&face.default_advance.to_le_bytes());
+    }
+    format!("sg2-{h:016x}-{:?}", options.direction)
 }
 
 pub fn diff_snapshots(a: &Snapshot, b: &Snapshot) -> Vec<String> {

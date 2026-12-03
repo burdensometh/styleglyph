@@ -50,23 +50,46 @@ fn level_for(direction: Direction, base: Direction) -> u8 {
     if direction == base || direction == Direction::Neutral { 0 } else { 1 }
 }
 
+fn presentation_of(cps: &[CodePoint]) -> Presentation {
+    let mut p = Presentation::Unspecified;
+    for cp in cps {
+        match cp.ch {
+            '\u{fe0e}' => p = Presentation::Text,
+            '\u{fe0f}' => p = Presentation::Emoji,
+            _ => {}
+        }
+    }
+    // Without an explicit selector, a sequence made of emoji-presentation
+    // characters still defaults to emoji.
+    if p == Presentation::Unspecified && cps.iter().any(|cp| is_emoji_presentation_default(cp.ch)) { Presentation::Emoji } else { p }
+}
+
+fn is_sequence_tail(c: char) -> bool { is_mark(c) || is_variation_selector(c) || is_join_control(c) }
+
 pub fn make_atoms(points: &[CodePoint], base: Direction) -> Vec<AtomicSpan> {
     let mut atoms = Vec::new();
     let mut i = 0;
     while i < points.len() {
         let first = &points[i];
         let mut end = i + 1;
-        let control = is_directional_control(first.ch) || is_join_control(first.ch);
-        // A base consumes following marks, selectors and join controls. A
-        // leading mark is retained as its own atom so a malformed paragraph
-        // is still observable rather than silently dropped.
+        let mut control = is_directional_control(first.ch);
+        // Consume the complete display sequence: a base plus all following
+        // marks, variation selectors, join controls and the glyphs they join
+        // (e.g. emoji ZWJ sequences). A leading mark is retained as its own
+        // atom so a malformed paragraph is still observable rather than
+        // silently dropped. Only ZWJ may bridge to another base; ZWNJ is
+        // consumed as a tail but never joins the following glyph.
         while end < points.len() {
             let c = points[end].ch;
-            if is_mark(c) || is_variation_selector(c) || is_join_control(c) { end += 1; } else { break; }
+            if is_sequence_tail(c) { end += 1; }
+            else if points[end - 1].ch == '\u{200d}' { end += 1; }
+            else { break; }
         }
+        if is_join_control(first.ch) { control = true; }
         let source = first.byte_span.clone().union(points[end - 1].byte_span.clone());
         let cps = points[i..end].to_vec();
-        atoms.push(AtomicSpan { source, script: first.script, direction: first.direction, level: level_for(first.direction, base), codepoints: cps, is_control: control || is_directional_control(first.ch) });
+        let presentation = presentation_of(&cps);
+        atoms.push(AtomicSpan { source, script: first.script, direction: first.direction, level: level_for(first.direction, base), codepoints: cps, is_control: control, presentation });
         i = end;
     }
     atoms
@@ -125,4 +148,15 @@ mod tests {
     #[test] fn combining_marks_stay_with_base() { let a = analyze("a\u{301}b", Direction::Ltr); assert_eq!(a.atoms.len(), 2); assert_eq!(&a.text[a.atoms[0].source.start..a.atoms[0].source.end], "a\u{301}"); }
     #[test] fn continuation_byte_is_rejected() { assert!(validate_boundary("é", 1).is_err()); }
     #[test] fn edit_preserves_utf8() { let out = edit_text("ab", &Edit { replace: Span::new(1,2), insert: "中".into() }).unwrap(); assert_eq!(out, "a中"); }
+    #[test] fn zwj_joins_but_zwnj_does_not() {
+        let zwj = analyze("a\u{200d}b", Direction::Ltr);
+        assert_eq!(zwj.atoms.len(), 1, "ZWJ bridges into one display sequence");
+        let zwnj = analyze("a\u{200c}b", Direction::Ltr);
+        assert_eq!(zwnj.atoms.len(), 2, "ZWNJ stays with its base but does not join the next one");
+    }
+    #[test] fn presentation_follows_selectors() {
+        assert_eq!(analyze("\u{2764}\u{fe0f}", Direction::Ltr).atoms[0].presentation, Presentation::Emoji);
+        assert_eq!(analyze("\u{2764}\u{fe0e}", Direction::Ltr).atoms[0].presentation, Presentation::Text);
+        assert_eq!(analyze("\u{1f469}\u{200d}\u{1f4bb}", Direction::Ltr).atoms[0].presentation, Presentation::Emoji);
+    }
 }

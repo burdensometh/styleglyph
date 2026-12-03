@@ -33,11 +33,22 @@ pub struct AtomicSpan {
     pub direction: Direction,
     pub level: u8,
     pub is_control: bool,
+    pub presentation: Presentation,
 }
 impl AtomicSpan {
     pub fn first_char(&self) -> Option<char> { self.codepoints.first().map(|c| c.ch) }
     pub fn last_char(&self) -> Option<char> { self.codepoints.last().map(|c| c.ch) }
     pub fn is_mark_cluster(&self) -> bool { self.codepoints.iter().skip(1).any(|c| is_mark(c.ch)) }
+    /// The codepoints a face must actually render for this atomic cluster.
+    /// Variation selectors and join controls are directives, not glyphs.
+    pub fn visible_chars(&self) -> Vec<char> {
+        self.codepoints.iter().map(|p| p.ch)
+            .filter(|c| !is_join_control(*c) && !is_directional_control(*c) && !is_variation_selector(*c))
+            .collect()
+    }
+    /// Complete display sequences (VS/ZWJ joined emoji or any inherited tail)
+    /// that must resolve to a single face.
+    pub fn is_display_sequence(&self) -> bool { self.codepoints.len() > 1 }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,8 +76,17 @@ impl FontBook {
     pub fn preferred_faces(&self) -> Vec<&FontFace> { self.preferred.iter().filter_map(|id| self.face(id)).collect() }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presentation { Unspecified, Text, Emoji }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FontDecision { pub face_id: String, pub uncovered: Vec<char>, pub reason: String }
+pub struct FontDecision {
+    pub face_id: String,
+    pub uncovered: Vec<char>,
+    pub reason: String,
+    pub presentation: Presentation,
+    pub missing: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Glyph { pub id: u32, pub source: Span, pub advance: i32, pub offset: (i32, i32), pub face_id: String, pub missing: bool }
@@ -148,6 +168,19 @@ pub fn is_mark(c: char) -> bool {
     matches!(c as u32, 0x300..=0x36f | 0x483..=0x489 | 0x591..=0x5bd | 0x610..=0x61a | 0x64b..=0x65f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe20..=0xfe2f)
 }
 pub fn is_variation_selector(c: char) -> bool { matches!(c as u32, 0xfe00..=0xfe0f | 0xe0100..=0xe01ef) }
+/// Codepoints whose default presentation is emoji (Unicode
+/// Emoji_Presentation=Yes, restricted to the ranges the fixture fonts use).
+pub fn is_emoji_presentation_default(c: char) -> bool {
+    matches!(c as u32,
+        0x1f1e6..=0x1f1ff | 0x1f300..=0x1f5ff | 0x1f600..=0x1f64f | 0x1f680..=0x1f6ff
+        | 0x1f900..=0x1f9ff | 0x1fa70..=0x1faff
+        | 0x231a..=0x231b | 0x23e9..=0x23ec | 0x23f0 | 0x23f3 | 0x25fd..=0x25fe
+        | 0x2614..=0x2615 | 0x2648..=0x2653 | 0x267f | 0x2693 | 0x26a1 | 0x26aa..=0x26ab
+        | 0x26bd..=0x26be | 0x26c4..=0x26c5 | 0x26ce | 0x26d4 | 0x26ea | 0x26f2..=0x26f3
+        | 0x26f5 | 0x26fa | 0x26fd | 0x2705 | 0x270a..=0x270b | 0x2728 | 0x274c | 0x274e
+        | 0x2753..=0x2755 | 0x2757 | 0x2795..=0x2797 | 0x27b0 | 0x27bf | 0x2b1b..=0x2b1c
+        | 0x2b50 | 0x2b55)
+}
 pub fn is_join_control(c: char) -> bool { matches!(c, '\u{200c}' | '\u{200d}') }
 pub fn is_directional_control(c: char) -> bool { matches!(c as u32, 0x202a..=0x202e | 0x2066..=0x2069) }
 pub fn is_whitespace(c: char) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u{3000}' }
