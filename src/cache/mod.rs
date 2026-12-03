@@ -61,6 +61,10 @@ fn reusable_run_count(old: &[ShapedRun], new: &[ShapedRun], old_changed: Span, n
 pub fn contract_key(text: &str, options: &ParagraphOptions, fonts: &FontBook) -> String {
     let mut h = 1469598103934665603u64;
     for b in text.bytes().chain(options.width.to_le_bytes()).chain(options.line_height.to_le_bytes()).chain(options.features.revision.to_le_bytes()).chain(fonts.revision.to_le_bytes()) { h = (h ^ b as u64).wrapping_mul(1099511628211); }
+    // Justification policy and protected name/code regions are part of the
+    // paragraph geometry identity: changing them must not reuse a snapshot
+    // laid out under a different allocation.
+    for b in options.effective_justification().fingerprint().bytes() { h = (h ^ b as u64).wrapping_mul(1099511628211); }
     format!("sg1-{h:016x}-{:?}-{}", options.direction, fonts.faces.iter().map(|f| f.revision).sum::<u64>())
 }
 

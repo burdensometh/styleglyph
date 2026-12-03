@@ -96,13 +96,32 @@ impl ShapedCluster {
 pub struct ShapedRun { pub source: Span, pub script: Script, pub direction: Direction, pub level: u8, pub clusters: Vec<ShapedCluster>, pub feature_revision: u64 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PositionedCluster { pub cluster_index: usize, pub source: Span, pub x: i32, pub y: i32, pub width: i32, pub line: usize, pub visual_index: usize, pub direction: Direction, pub carets: Vec<CaretStop> }
+pub struct PositionedCluster { pub cluster_index: usize, pub source: Span, pub x: i32, pub y: i32, pub width: i32, pub line: usize, pub visual_index: usize, pub direction: Direction, pub carets: Vec<CaretStop>, /// Extra width (in font units) allocated to this cluster by justification;
+    /// zero for every cluster that is not a stretched whitespace gap.
+    pub stretch: i32 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisualLine { pub index: usize, pub y: i32, pub height: i32, pub width: i32, pub clusters: Vec<PositionedCluster> }
 
+/// One stretchable whitespace gap that received surplus line width. The
+/// record keeps the natural advance and the new box so click/caret/highlight
+/// consumers can audit the allocation that moved the visual coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LayoutResult { pub width: i32, pub line_height: i32, pub lines: Vec<VisualLine>, pub carets: Vec<CaretStop> }
+pub struct GapAllocation {
+    pub line: usize,
+    pub cluster_index: usize,
+    pub source: Span,
+    pub x: i32,
+    pub natural_width: i32,
+    pub added: i32,
+    pub width: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutResult { pub width: i32, pub line_height: i32, pub lines: Vec<VisualLine>, pub carets: Vec<CaretStop>, /// Deterministic per-gap allocations produced by the justification pass.
+    /// Empty when justification is disabled, the line is the paragraph end,
+    /// the line already fills the target width, or no stretchable gap exists.
+    pub allocations: Vec<GapAllocation> }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Point { pub x: i32, pub y: i32 }
@@ -116,13 +135,209 @@ pub struct Highlight { pub line: usize, pub x: i32, pub width: i32, pub source: 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection { pub source: Span, pub anchor: Hit, pub focus: Hit, pub highlights: Vec<Highlight>, pub copied: String }
 
+/// Kind of an editor inline region whose glyph box must never be stretched
+/// by line justification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InlineRegionKind {
+    /// A editor "name" region (a mention, identifier or named entity).
+    Name,
+    /// An inline-code region (for example a backtick code span).
+    Code,
+}
+
+/// A source byte span marking a non-stretchable glyph region. Clusters that
+/// overlap the span keep their natural advance; whitespace inside the span is
+/// not an eligible justification gap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineRegion {
+    pub span: Span,
+    pub kind: InlineRegionKind,
+}
+impl InlineRegion {
+    pub fn new(span: Span, kind: InlineRegionKind) -> Self { Self { span, kind } }
+    pub fn name(start: usize, end: usize) -> Self { Self { span: Span::new(start, end), kind: InlineRegionKind::Name } }
+    pub fn code(start: usize, end: usize) -> Self { Self { span: Span::new(start, end), kind: InlineRegionKind::Code } }
+    pub fn named(span: Span) -> Self { Self::new(span, InlineRegionKind::Name) }
+    pub fn inline_code(span: Span) -> Self { Self::new(span, InlineRegionKind::Code) }
+    pub fn is_name(&self) -> bool { self.kind == InlineRegionKind::Name }
+    pub fn is_code(&self) -> bool { self.kind == InlineRegionKind::Code }
+    /// True when a cluster source span overlaps this protected region.
+    pub fn overlaps(&self, source: &Span) -> bool { self.span.intersects(source.clone()) }
+}
+
+/// Lightweight inline markup scanning used to derive [`InlineRegion`]s from
+/// the source text when the editor does not attach regions explicitly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MarkupMode {
+    /// Only explicitly configured regions are protected.
+    #[default]
+    Off,
+    /// Recognize backtick inline-code spans and `@name` mentions.
+    Auto,
+    /// Recognize only backtick inline-code spans.
+    CodeOnly,
+    /// Recognize only `@name` (and bracketed name) spans.
+    NamesOnly,
+}
+
+/// Which whitespace characters are treated as stretchable justification gaps.
+/// Line-break controls (`\n`, `\r`) are never stretchable regardless of
+/// this policy because they terminate a line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StretchPolicy {
+    /// U+0020 SPACE — the ordinary inter-word gap.
+    pub ascii_space: bool,
+    /// U+3000 IDEOGRAPHIC SPACE.
+    pub ideographic_space: bool,
+    /// U+0009 TAB.
+    pub tab: bool,
+}
+impl Default for StretchPolicy {
+    fn default() -> Self { Self { ascii_space: true, ideographic_space: false, tab: false } }
+}
+impl StretchPolicy {
+    pub fn spaces_only() -> Self { Self::default() }
+    pub fn all_separators() -> Self { Self { ascii_space: true, ideographic_space: true, tab: true } }
+    pub fn allows_char(self, c: char) -> bool {
+        match c {
+            ' ' => self.ascii_space,
+            '\u{3000}' => self.ideographic_space,
+            '\t' => self.tab,
+            _ => false,
+        }
+    }
+    /// A cluster is a stretchable whitespace gap when every source character
+    /// is a policy-allowed separator.
+    pub fn allows_text(self, text: &str, source: &Span) -> bool {
+        if source.start >= source.end || source.end > text.len() { return false; }
+        let slice = &text[source.start..source.end];
+        !slice.is_empty() && slice.chars().all(|c| self.allows_char(c))
+    }
+}
+
+/// Justification configuration for the layout pass.
+///
+/// When [`Justification::enabled`], every line except the paragraph's final
+/// line distributes its surplus width (`target - natural`) evenly — the
+/// integer remainder goes to the leftmost visual gaps — over eligible
+/// stretchable whitespace clusters. Name and inline-code regions are fixed
+/// glyph boxes: clusters overlapping them never receive stretch, and spaces
+/// inside them are not gaps. A line at or beyond the target width, the final
+/// line, or a line without an eligible gap keeps its natural width.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Justification {
+    pub enabled: bool,
+    /// Explicit non-stretchable name/code regions from the editor.
+    pub regions: Vec<InlineRegion>,
+    /// Optional markup-derived regions.
+    pub markup: MarkupMode,
+    /// Whitespace characters eligible for stretching.
+    pub stretch: StretchPolicy,
+}
+impl Default for Justification {
+    /// The editor default: justification on over ordinary ASCII spaces, with
+    /// no explicit regions and no markup scanning.
+    fn default() -> Self { Self { enabled: true, regions: Vec::new(), markup: MarkupMode::Off, stretch: StretchPolicy::default() } }
+}
+impl Justification {
+    pub fn disabled() -> Self { Self { enabled: false, ..Self::default() } }
+    pub fn off() -> Self { Self::disabled() }
+    pub fn enabled() -> Self { Self::default() }
+    pub fn with_regions(mut self, regions: Vec<InlineRegion>) -> Self { self.regions = regions; self }
+    pub fn with_region(mut self, region: InlineRegion) -> Self { self.regions.push(region); self }
+    pub fn with_markup(mut self, markup: MarkupMode) -> Self { self.markup = markup; self }
+    pub fn with_stretch(mut self, stretch: StretchPolicy) -> Self { self.stretch = stretch; self }
+    /// Deterministic identity fragment for the cache contract key.
+    pub fn fingerprint(&self) -> String {
+        let mut s = String::new();
+        s.push_str(if self.enabled { "j1" } else { "j0" });
+        s.push_str(match self.markup { MarkupMode::Off => ":m0", MarkupMode::Auto => ":m1", MarkupMode::CodeOnly => ":m2", MarkupMode::NamesOnly => ":m3" });
+        s.push_str(&format!(":p{}{}{}", self.stretch.ascii_space as u8, self.stretch.ideographic_space as u8, self.stretch.tab as u8));
+        let mut regions = self.regions.clone();
+        regions.sort_by_key(|r| (r.span.start, r.span.end, r.kind as u8));
+        for r in regions { s.push_str(&format!(":r{}-{}-{}", r.span.start, r.span.end, r.kind as u8)); }
+        s
+    }
+}
+
+/// Aliases used by integrators that prefer the "justify config/options"
+/// vocabulary. All are the same canonical type.
+pub type JustifyConfig = Justification;
+pub type JustifyOptions = Justification;
+pub type JustificationOptions = Justification;
+pub type RegionKind = InlineRegionKind;
+pub type InlineKind = InlineRegionKind;
+pub type RegionRole = InlineRegionKind;
+pub type RegionType = InlineRegionKind;
+/// Aliases for the protected-region descriptor.
+pub type Region = InlineRegion;
+pub type InlineRegionSpan = InlineRegion;
+pub type GlyphRegion = InlineRegion;
+pub type ProtectedRegion = InlineRegion;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FeatureSet { pub ligatures: bool, pub contextual_forms: bool, pub mark_positioning: bool, pub emoji_presentation: bool, pub revision: u64 }
 impl Default for FeatureSet { fn default() -> Self { Self { ligatures: true, contextual_forms: true, mark_positioning: true, emoji_presentation: true, revision: 1 } } }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParagraphOptions { pub direction: Direction, pub width: i32, pub line_height: i32, pub features: FeatureSet }
-impl Default for ParagraphOptions { fn default() -> Self { Self { direction: Direction::Ltr, width: 640, line_height: 20, features: FeatureSet::default() } } }
+pub struct ParagraphOptions {
+    pub direction: Direction,
+    pub width: i32,
+    pub line_height: i32,
+    pub features: FeatureSet,
+    /// Master justification switch. `true` (the default) applies the
+    /// configuration in [`ParagraphOptions::justification`]; set `false` to
+    /// keep every line at its natural width regardless of that config.
+    pub justify: bool,
+    /// Detailed justification and protected name/code region configuration.
+    pub justification: Justification,
+    /// Convenience flat list of editor "name" byte spans; merged into
+    /// [`Justification::regions`] as [`InlineRegionKind::Name`].
+    pub names: Vec<Span>,
+    /// Convenience flat list of inline-code byte spans; merged into
+    /// [`Justification::regions`] as [`InlineRegionKind::Code`].
+    pub code_spans: Vec<Span>,
+    /// Direct protected-region list (the common integrator shorthand for
+    /// `justification.regions`); merged into the effective configuration.
+    pub regions: Vec<InlineRegion>,
+    /// Alternative name for [`ParagraphOptions::regions`].
+    pub inline_regions: Vec<InlineRegion>,
+}
+impl ParagraphOptions {
+    /// Enable/disable justified spacing for these options.
+    pub fn with_justify(mut self, justify: bool) -> Self { self.justify = justify; self }
+    /// Attach a justification configuration.
+    pub fn with_justification(mut self, justification: Justification) -> Self { self.justification = justification; self }
+    /// Attach protected name/code regions.
+    pub fn with_regions(mut self, regions: Vec<InlineRegion>) -> Self { self.justification.regions = regions; self.justify = true; self }
+    /// Attach flat name byte spans.
+    pub fn with_names(mut self, names: Vec<Span>) -> Self { self.names = names; self.justify = true; self }
+    /// Attach flat inline-code byte spans.
+    pub fn with_code_spans(mut self, code_spans: Vec<Span>) -> Self { self.code_spans = code_spans; self.justify = true; self }
+    /// The effective justification configuration after applying the master
+    /// switch and merging the flat name/code span lists and direct region
+    /// lists.
+    pub fn effective_justification(&self) -> Justification {
+        let mut j = self.justification.clone();
+        j.enabled = j.enabled && self.justify;
+        for span in &self.names { j.regions.push(InlineRegion::name(span.start, span.end)); }
+        for span in &self.code_spans { j.regions.push(InlineRegion::code(span.start, span.end)); }
+        j.regions.extend(self.regions.iter().cloned());
+        j.regions.extend(self.inline_regions.iter().cloned());
+        j.regions.sort_by_key(|r| (r.span.start, r.span.end, r.kind as u8));
+        j.regions.dedup();
+        j
+    }
+}
+impl Default for ParagraphOptions {
+    fn default() -> Self {
+        Self {
+            direction: Direction::Ltr, width: 640, line_height: 20, features: FeatureSet::default(),
+            justify: true, justification: Justification::default(),
+            names: Vec::new(), code_spans: Vec::new(), regions: Vec::new(), inline_regions: Vec::new(),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paragraph { pub analysis: Analysis, pub runs: Vec<ShapedRun>, pub layout: LayoutResult }

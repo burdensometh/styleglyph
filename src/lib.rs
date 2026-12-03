@@ -7,18 +7,20 @@ pub mod text;
 pub mod shaping;
 pub mod fallback;
 pub mod layout;
+pub mod justify;
 pub mod selection;
 pub mod cache;
 pub mod reference;
 
 pub use model::*;
+pub use justify::{distribute, editor_config, is_stretch_gap, parse_code_spans, parse_name_spans, resolve_regions};
 
 /// One complete cold pipeline. Incremental clients can call the individual
 /// modules when they need to retain a cache or inspect an intermediate stage.
 pub fn shape_paragraph(input: &str, options: &ParagraphOptions, fonts: &FontBook) -> Result<Paragraph, EngineError> {
     let analysis = text::analyze(input, options.direction);
     let runs = shaping::shape(&analysis, fonts, &options.features)?;
-    let laid_out = layout::layout(&analysis, &runs, options.width, options.line_height)?;
+    let laid_out = layout::layout_with_options(&analysis, &runs, options)?;
     Ok(Paragraph { analysis, runs, layout: laid_out })
 }
 

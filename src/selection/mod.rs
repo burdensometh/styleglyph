@@ -60,6 +60,7 @@ pub fn make_selection(analysis: &Analysis, layout: &LayoutResult, anchor: Hit, f
 
 pub fn project_hit(layout: &LayoutResult, hit: &Hit) -> Option<Point> {
     let line = layout.lines.get(hit.line)?;
+    if line.clusters.is_empty() { return Some(Point { x: 0, y: line.y + line.height / 2 }); }
     let preferred = line.clusters.iter().find(|cluster| cluster.cluster_index == hit.cluster_index)
         .and_then(|cluster| cluster.carets.iter().find(|caret| caret.byte_offset == hit.byte_offset && caret.affinity == hit.affinity));
     let caret = preferred.or_else(|| line.clusters.iter().flat_map(|cluster| &cluster.carets)

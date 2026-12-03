@@ -8,7 +8,7 @@ pub fn cold(text: &str, options: &ParagraphOptions, fonts: &FontBook) -> Result<
     // an independent cold rebuild rather than another cache path.
     let analysis = crate::text::analyze(&text.to_string(), options.direction);
     let runs = crate::shaping::shape(&analysis.clone(), &fonts.clone(), &options.features.clone())?;
-    let layout = crate::layout::layout(&analysis.clone(), &runs.clone(), options.width, options.line_height)?;
+    let layout = crate::layout::layout_with_options(&analysis.clone(), &runs.clone(), options)?;
     Ok(Paragraph { analysis, runs, layout })
 }
 

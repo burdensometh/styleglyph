@@ -1,0 +1,3 @@
+Meeting @Alice about the `layout` gap budget today.
+The justify pass stretches only ordinary spaces; @Bob and `code spans` stay fixed.
+RTL العربية and Hebrew אבג lines keep logical copy order after wrapping.
