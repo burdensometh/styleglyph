@@ -67,3 +67,66 @@ fn all_reference_corpus_hits_round_trip(){
     let fonts=styleglyph::fallback::fixture_fonts();
     for text in styleglyph::reference::corpus(){let p=styleglyph::shape_paragraph(text,&options(72),&fonts).unwrap();styleglyph::reference::validate_round_trips(&p).unwrap();}
 }
+
+#[test]
+fn wrapped_bidi_selection_copies_logical_bytes_across_lines(){
+    let fonts=styleglyph::fallback::fixture_fonts();
+    // Tight width forces line breaks inside and around the Hebrew run; the
+    // visual order is reversed, so the copy path proves it never reads bytes
+    // in visual order.
+    let text="abcde אבג fghij";
+    let p=styleglyph::shape_paragraph(text,&options(42),&fonts).unwrap();
+    assert!(p.layout.lines.len()>1,"fixture must wrap");
+    let anchor=Hit{byte_offset:0,affinity:Affinity::Leading,line:0,cluster_index:0,distance:0};
+    let focus=Hit{byte_offset:text.len(),affinity:Affinity::Trailing,line:p.layout.lines.len()-1,cluster_index:0,distance:0};
+    let s=styleglyph::selection::make_selection(&p.analysis,&p.layout,anchor,focus).unwrap();
+    assert_eq!(s.copied,text);
+    // Every highlight stays within a single visual line and the fragments
+    // together cover every byte of the logical selection.
+    assert!(s.highlights.iter().all(|h| h.line < p.layout.lines.len()));
+    let mut covered=vec![false;text.len()];
+    for h in &s.highlights{ for i in h.source.start..h.source.end { covered[i]=true; } }
+    for (i,_) in text.char_indices(){ assert!(covered[i],"logical byte {i} has no visual highlight"); }
+}
+
+#[test]
+fn point_hit_point_stays_on_same_visual_edge_across_widths(){
+    let fonts=styleglyph::fallback::fixture_fonts();
+    // Includes an isolate control pair (RLE/PDF) so the sweep also exercises
+    // caret geometry with controls hidden from the visual line.
+    let text=format!("left אבג \u{202b}right\u{202c}");
+    for width in [30,36,48,64,96,160,320]{
+        let p=styleglyph::shape_paragraph(&text,&options(width),&fonts).unwrap();
+        for line in &p.layout.lines{
+            let mut x=0;
+            while x<=line.width{
+                let point=Point{x,y:line.y+line.height/2};
+                let hit=styleglyph::selection::hit_test(&p.layout,point).unwrap();
+                let projected=styleglyph::selection::project_hit(&p.layout,&hit).expect("hit projects to a legal caret");
+                let again=styleglyph::selection::hit_test(&p.layout,projected).unwrap();
+                assert_eq!((hit.byte_offset,hit.affinity),(again.byte_offset,again.affinity),
+                    "width {width} x {x}: point->hit->point drifted");
+                x+=3;
+            }
+        }
+    }
+}
+
+#[test]
+fn isolate_controls_survive_cold_reference_and_edits(){
+    let fonts=styleglyph::fallback::fixture_fonts();
+    let text=format!("a\u{202b}אב\u{202c}b");
+    let p=styleglyph::shape_paragraph(&text,&options(200),&fonts).unwrap();
+    let cold=styleglyph::reference::cold(&text,&options(200),&fonts).unwrap();
+    assert!(styleglyph::reference::compare(&p,&cold).equal);
+    let control:Vec<_>=p.analysis.atoms.iter()
+        .filter(|a|!a.codepoints.is_empty() && a.codepoints.iter().all(|c|is_directional_control(c.ch)))
+        .collect();
+    assert!(!control.is_empty());
+    assert!(p.layout.lines.iter().flat_map(|l|l.clusters.iter()).all(|c|c.source!=control[0].source));
+    // Full-document selection still copies every byte, controls included.
+    let anchor=Hit{byte_offset:0,affinity:Affinity::Leading,line:0,cluster_index:0,distance:0};
+    let focus=Hit{byte_offset:text.len(),affinity:Affinity::Trailing,line:0,cluster_index:0,distance:0};
+    let s=styleglyph::selection::make_selection(&p.analysis,&p.layout,anchor,focus).unwrap();
+    assert_eq!(s.copied,text);
+}

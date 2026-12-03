@@ -10,7 +10,19 @@ fn glyph_id(face: &str, ch: char, salt: u32) -> u32 {
 }
 
 fn control_cluster(atom: &AtomicSpan, decision: FontDecision) -> ShapedCluster {
-    ShapedCluster { source: atom.source.clone(), glyphs: Vec::new(), advance: 0, script: atom.script, direction: atom.direction, level: atom.level, face_id: decision.face_id.clone(), carets: vec![CaretStop { byte_offset: atom.source.start, x: 0, affinity: Affinity::Leading, kind: CaretKind::ClusterEdge }, CaretStop { byte_offset: atom.source.end, x: 0, affinity: Affinity::Trailing, kind: CaretKind::ClusterEdge }], decision }
+    // Directional isolate/embedding controls are pure bidi protocol: they
+    // never render and must not leave a caret footprint. Layout additionally
+    // hides these clusters from the visual line. Standalone join controls are
+    // kept as logical partition placeholders and still expose edge carets.
+    let carets = if atom.codepoints.iter().any(|p| is_directional_control(p.ch)) {
+        Vec::new()
+    } else {
+        vec![
+            CaretStop { byte_offset: atom.source.start, x: 0, affinity: Affinity::Leading, kind: CaretKind::ClusterEdge },
+            CaretStop { byte_offset: atom.source.end, x: 0, affinity: Affinity::Trailing, kind: CaretKind::ClusterEdge },
+        ]
+    };
+    ShapedCluster { source: atom.source.clone(), glyphs: Vec::new(), advance: 0, script: atom.script, direction: atom.direction, level: atom.level, face_id: decision.face_id.clone(), carets, decision }
 }
 
 fn simple_cluster(atom: &AtomicSpan, face: &FontFace, decision: FontDecision, features: &FeatureSet) -> ShapedCluster {
