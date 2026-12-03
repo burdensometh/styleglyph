@@ -10,8 +10,27 @@ pub mod layout;
 pub mod selection;
 pub mod cache;
 pub mod reference;
+pub mod legacy;
+pub mod migration;
 
 pub use model::*;
+pub use legacy::{
+    load_legacy_snapshot, parse_legacy_snapshot, select as legacy_select, LegacyRun,
+    LegacySelection, LegacySnapshot,
+};
+pub use migration::{
+    compare_runs, diff_legacy_runs, import_file, import_legacy_file, migrate, migrate_file,
+    migrate_legacy, migrate_legacy_snapshot, ActiveLayout, DiffCounts, MigrationCheckpoint,
+    MigrationFailpoint, MigrationManager, MigrationOutcome, MigrationPlan, MigrationReceipt,
+    MigrationReport, MigrationStore, JobRecord, JobStage, RunComparison, RunDifference, RunDiff,
+    RunDiffKind, StagedMigration,
+};
+
+/// Compatibility alias for callers that prefer the "migrator" module name.
+pub mod migrator {
+    pub use crate::migration::*;
+    pub use crate::legacy::{LegacyRun, LegacySelection, LegacySnapshot};
+}
 
 /// One complete cold pipeline. Incremental clients can call the individual
 /// modules when they need to retain a cache or inspect an intermediate stage.

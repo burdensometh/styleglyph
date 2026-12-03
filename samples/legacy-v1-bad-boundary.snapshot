@@ -1,0 +1,5 @@
+STYLEGLYPH/1
+direction=ltr
+width=72
+text=office العربية 中文
+runs=0:6:Latin:ltr;6:7:Common:ltr;7:8:Arabic:rtl;21:22:Common:rtl;22:28:Han:ltr

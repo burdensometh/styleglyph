@@ -12,8 +12,11 @@ pub enum Affinity { Leading, Trailing }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaretKind { ClusterEdge, Internal }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span { pub start: usize, pub end: usize }
+impl std::fmt::Display for Span {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{}..{}", self.start, self.end) }
+}
 impl Span {
     pub fn new(start: usize, end: usize) -> Self { Self { start, end } }
     pub fn len(&self) -> usize { self.end.saturating_sub(self.start) }
@@ -140,7 +143,25 @@ pub struct CacheReceipt { pub old_revision: u64, pub new_revision: u64, pub inva
 pub struct DiffReport { pub equal: bool, pub first_cluster: Option<usize>, pub reason: String, pub fast_width: i32, pub reference_width: i32 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum EngineError { InvalidUtf8Boundary(usize), InvalidRange(Span), EmptyFontBook, NoFaceForCluster(Span), InvalidWidth, InvalidLineHeight, CacheConflict(String), Invariant(String), Parse(String) }
+pub enum EngineError {
+    InvalidUtf8Boundary(usize),
+    InvalidRange(Span),
+    EmptyFontBook,
+    NoFaceForCluster(Span),
+    InvalidWidth,
+    InvalidLineHeight,
+    CacheConflict(String),
+    Invariant(String),
+    Parse(String),
+    /// A legacy v1 snapshot line is malformed or uses an unsupported token.
+    LegacyFormat(String),
+    /// Two byte runs in a legacy snapshot overlap (or are not ordered).
+    LegacyOverlap(String),
+    /// Migration orchestration failed before the active layout was replaced.
+    Migration(String),
+    /// Reading or writing a migration checkpoint/state file failed.
+    Io(String),
+}
 impl std::fmt::Display for EngineError { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "{:?}", self) } }
 impl std::error::Error for EngineError {}
 
